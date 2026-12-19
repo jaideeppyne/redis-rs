@@ -180,41 +180,16 @@ impl TestContext {
             crate::utils::start_tls_crypto_provider();
         }
 
-        let mut con;
-
         let millisecond = Duration::from_millis(1);
-        let mut retries = 0;
-        loop {
-            match client.get_connection() {
-                Err(err) => {
-                    if err.is_connection_refusal() {
-                        // Check if the server is still alive
-                        if !server.is_alive() {
-                            panic_w_server_log_dump!(
-                                server,
-                                "Server exited before we could connect"
-                            );
-                        }
-
-                        // Wait and retry
-                        sleep(millisecond);
-                        retries += 1;
-                        if retries > 100000 {
-                            panic_w_server_log_dump!(
-                                server,
-                                "Tried to connect too many times, last error: {err}"
-                            );
-                        }
-                    } else {
-                        panic_w_server_log_dump!(server, "Could not connect: {err}");
-                    }
+        let mut con = server
+            .wait_until_ready(100_001, millisecond, || match client.get_connection() {
+                Ok(conn) => crate::server::Readiness::Ready(conn),
+                Err(err) if err.is_connection_refusal() => {
+                    crate::server::Readiness::Retry(err.to_string())
                 }
-                Ok(x) => {
-                    con = x;
-                    break;
-                }
-            }
-        }
+                Err(err) => crate::server::Readiness::Failed(err.to_string()),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
 
         // Redis may still be loading its dataset after accepting connections,
         // especially with TLS where the handshake completes before Redis is fully ready.

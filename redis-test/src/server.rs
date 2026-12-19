@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
 use std::io::Write;
 use std::path::Path;
-use std::{env, fs, path::PathBuf, process};
+use std::{env, fs, path::PathBuf, process, thread, time::Duration};
 
 use crate::utils::{
     CommandMultiArgs, TlsFilePaths, build_keys_and_certs_for_tls, get_random_available_port,
@@ -246,6 +246,12 @@ impl Default for RedisServer {
     fn default() -> Self {
         RedisServerBuilder::new().build()
     }
+}
+
+pub(crate) enum Readiness<T> {
+    Ready(T),
+    Retry(String),
+    Failed(String),
 }
 
 impl RedisServer {
@@ -506,6 +512,38 @@ impl RedisServer {
         info
     }
 
+    /// Waits for the caller's startup probe without accepting readiness from a process
+    /// that is known to have exited (for example after losing its port to another server).
+    pub(crate) fn wait_until_ready<T>(
+        &mut self,
+        max_attempts: usize,
+        interval: Duration,
+        mut probe: impl FnMut() -> Readiness<T>,
+    ) -> Result<T, String> {
+        for attempt in 1..=max_attempts {
+            if !self.is_alive() {
+                break;
+            }
+            match probe() {
+                Readiness::Ready(value) if self.is_alive() => return Ok(value),
+                Readiness::Ready(_) => break,
+                Readiness::Retry(error) if attempt == max_attempts => {
+                    let info = self.stop_with_info();
+                    return Err(format!(
+                        "Server not ready after {max_attempts} attempts: {error}\n{info}"
+                    ));
+                }
+                Readiness::Retry(_) => thread::sleep(interval),
+                Readiness::Failed(error) => {
+                    let info = self.stop_with_info();
+                    return Err(format!("Server readiness check failed: {error}\n{info}"));
+                }
+            }
+        }
+        let info = self.stop_with_info();
+        Err(format!("Server exited before it became ready\n{info}"))
+    }
+
     /// Stops the server (if it was running)
     ///
     /// It's safe to call this function on an already stopped server.
@@ -697,4 +735,54 @@ fn get_major_version() -> u8 {
     let (_, res) = full_string.split_once(" v=").unwrap();
     let (res, _) = res.split_once(".").unwrap();
     res.parse().unwrap()
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    fn retry_then_return_the_probe_value() {
+        let mut server = RedisServerBuilder::new().build();
+        let mut attempts = 0;
+        let result = server.wait_until_ready(2, Duration::ZERO, || {
+            attempts += 1;
+            if attempts == 1 {
+                Readiness::Retry("still starting".into())
+            } else {
+                Readiness::Ready(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert!(server.is_alive());
+    }
+
+    #[test]
+    fn report_exhaustion_and_stop_the_server() {
+        let mut server = RedisServerBuilder::new().build();
+        let mut attempts = 0;
+        let result = server.wait_until_ready::<()>(2, Duration::ZERO, || {
+            attempts += 1;
+            Readiness::Retry("last probe diagnostic".into())
+        });
+        let error = result.unwrap_err();
+        assert_eq!(attempts, 2);
+        assert!(error.contains("last probe diagnostic"), "{error}");
+        assert!(error.contains("Server command:"), "{error}");
+        assert!(!server.is_alive());
+    }
+
+    #[test]
+    fn do_not_probe_an_already_stopped_server() {
+        let mut server = RedisServerBuilder::new().build();
+        server.stop();
+        let result = server.wait_until_ready::<()>(2, Duration::ZERO, || {
+            panic!("a stopped server must not pass a readiness probe")
+        });
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("Server exited before it became ready"),
+            "{error}"
+        );
+    }
 }
